@@ -137,8 +137,26 @@ describe('ollama provider (mock fetch, free)', () => {
     await new OllamaProvider({ contextTokens: 16384, fetchImpl }).complete({ ...req, model: 'qwen' });
     expect(sent.options.num_ctx).toBe(16384);
   });
+  const failedBody = (err: Error) => new ReadableStream({ start(controller) { controller.error(err); } });
+  it.each(['fetch', 'stream', 'error body'])('treats an Ollama timeout during %s as a fatal infrastructure failure', async (phase) => {
+    const timeout = new DOMException('Request timed out', 'TimeoutError');
+    const fetchImpl: typeof fetch = async () => {
+      if (phase === 'fetch') throw timeout;
+      return new Response(failedBody(timeout), { status: phase === 'stream' ? 200 : 503 });
+    };
+    await expect(new OllamaProvider({ fetchImpl }).complete(req)).rejects.toMatchObject({
+      name: 'CognitionError', retryable: false, fatal: true,
+    });
+  });
+  it.each([200, 503])('preserves non-timeout errors reading an HTTP %i response', async (status) => {
+    const reset = new TypeError('connection reset');
+    const fetchImpl = async () => new Response(failedBody(reset), { status });
+    await expect(new OllamaProvider({ fetchImpl }).complete(req)).rejects.toBe(reset);
+  });
   it('explains when Ollama is not running', async () => {
     const fetchImpl = (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch;
-    await expect(new OllamaProvider({ fetchImpl }).complete(req)).rejects.toThrow(/ollama serve/);
+    await expect(new OllamaProvider({ fetchImpl }).complete(req)).rejects.toMatchObject({
+      message: expect.stringMatching(/ollama serve/), retryable: true, fatal: false,
+    });
   });
 });

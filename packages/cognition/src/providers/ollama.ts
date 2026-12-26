@@ -8,6 +8,16 @@ export interface OllamaOptions {
   fetchImpl?: typeof fetch;
 }
 
+// The deadline covers both the initial fetch and reading the response body.
+function requestFailed(err: unknown, phase: 'fetch' | 'body' = 'body'): never {
+  if (err instanceof Error && err.name === 'TimeoutError') {
+    // Retrying the same slow request would time out again. Stop the run without scoring the task (C-19).
+    throw new CognitionError(`Ollama request timed out: ${err.message}`, false, { fatal: true });
+  }
+  if (phase === 'body') throw err;
+  throw new CognitionError(`cannot reach Ollama (is \`ollama serve\` running?): ${err instanceof Error ? err.message : String(err)}`, true);
+}
+
 /**
  * Free, local cognition via Ollama (no money involved). Supports JSON-schema structured output, temperature and
  * seed, so sampling IS controlled (resolves conflict C-07 for runs that use it). Cost is always 0.
@@ -39,12 +49,9 @@ export class OllamaProvider implements CognitionProvider {
         signal: AbortSignal.timeout(req.timeoutMs ?? 600_000),
       });
     } catch (err) {
-      // Connection refused/reset is transient (the runner backs off, then stops the run as an infrastructure failure).
-      // A request timeout is not retried: the same slow call would just time out again.
-      const timedOut = err instanceof Error && err.name === 'TimeoutError';
-      throw new CognitionError(`cannot reach Ollama (is \`ollama serve\` running?): ${err instanceof Error ? err.message : String(err)}`, !timedOut);
+      requestFailed(err, 'fetch');
     }
-    if (!res.ok) throw new CognitionError(`Ollama ${res.status}: ${(await res.text()).slice(0, 400)}`, res.status >= 500);
+    if (!res.ok) throw new CognitionError(`Ollama ${res.status}: ${(await res.text().catch(requestFailed)).slice(0, 400)}`, res.status >= 500);
     // Streamed NDJSON: avoids fetch's 300 s header timeout on slow (e.g. CPU-only) machines.
     let text = '';
     let data: { model?: string; prompt_eval_count?: number; eval_count?: number } = {};
@@ -52,7 +59,7 @@ export class OllamaProvider implements CognitionProvider {
     const dec = new TextDecoder();
     let buf = '';
     for (;;) {
-      const { value, done } = await reader.read();
+      const { value, done } = await reader.read().catch(requestFailed);
       if (done) break;
       buf += dec.decode(value, { stream: true });
       let nl: number;

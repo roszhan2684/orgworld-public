@@ -34204,6 +34204,13 @@ function costOf(price, usage) {
 }
 
 // packages/cognition/src/providers/ollama.ts
+function requestFailed(err2, phase = "body") {
+  if (err2 instanceof Error && err2.name === "TimeoutError") {
+    throw new CognitionError(`Ollama request timed out: ${err2.message}`, false, { fatal: true });
+  }
+  if (phase === "body") throw err2;
+  throw new CognitionError(`cannot reach Ollama (is \`ollama serve\` running?): ${err2 instanceof Error ? err2.message : String(err2)}`, true);
+}
 var OllamaProvider = class {
   constructor(opts = {}) {
     this.opts = opts;
@@ -34233,17 +34240,16 @@ var OllamaProvider = class {
         signal: AbortSignal.timeout(req.timeoutMs ?? 6e5)
       });
     } catch (err2) {
-      const timedOut = err2 instanceof Error && err2.name === "TimeoutError";
-      throw new CognitionError(`cannot reach Ollama (is \`ollama serve\` running?): ${err2 instanceof Error ? err2.message : String(err2)}`, !timedOut);
+      requestFailed(err2, "fetch");
     }
-    if (!res.ok) throw new CognitionError(`Ollama ${res.status}: ${(await res.text()).slice(0, 400)}`, res.status >= 500);
+    if (!res.ok) throw new CognitionError(`Ollama ${res.status}: ${(await res.text().catch(requestFailed)).slice(0, 400)}`, res.status >= 500);
     let text = "";
     let data = {};
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
     for (; ; ) {
-      const { value, done } = await reader.read();
+      const { value, done } = await reader.read().catch(requestFailed);
       if (done) break;
       buf += dec.decode(value, { stream: true });
       let nl;
